@@ -1,9 +1,11 @@
-// WorkshopMapCycle for CS2 (CounterStrikeSharp): map rotation with Workshop and official maps, !rtv, !nominate, !maps, !nextmap.
+// WorkshopMapCycle for CS2 (CounterStrikeSharp): map rotation with Workshop and official maps, !rtv, !nominate, !maps, !nextmap, !timeleft,
+// and a vote for the next map before the match ends.
 // Settings: counterstrikesharp/configs/workshop_mapcycle.json (written on the first start).
 using System.Text.Json;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Core.Attributes.Registration;
+using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Cvars;
 using CounterStrikeSharp.API.Modules.Menu;
@@ -20,6 +22,9 @@ public class MapEntry
     public bool Official => Id == "";           // ships with the game (csgo/maps/<Name>.vpk)
     public string Cfg { get; set; } = "";       // optional cfg (csgo/cfg/<Cfg>) run on this map only, e.g. AWP-only;
                                                 // the game-mode cfg re-runs on every map load, so the next map is back to normal
+    public double Weight { get; set; } = 1;     // how often it shows up in a vote: 2 = twice as often, 0 = only when nominated
+    public int MinPlayers { get; set; } = 0;    // only in votes with at least this many players
+    public int MaxPlayers { get; set; } = 0;    // only in votes with at most this many players, 0 = no limit
 }
 
 public class CycleConfig
@@ -37,6 +42,19 @@ public class CycleConfig
     public int VoteSeconds { get; set; } = 20;             // = mp_endmatch_votenextleveltime
     public bool ChangeAtRoundEnd { get; set; } = false;   // true: an !rtv winner loads at round end; false: after 5 seconds
     public double RtvRatio { get; set; } = 0.6;
+    public double RtvMinMinutes { get; set; } = 2;         // !rtv works after this many minutes on the map ...
+    public int RtvMinRounds { get; set; } = 0;             // ... and this many rounds
+    public double RtvCooldownMinutes { get; set; } = 5;    // wait between two votes
+    public bool EndVote { get; set; } = false;             // ask for the next map before the match ends
+    public int EndVoteRoundsLeft { get; set; } = 2;        // when this many rounds are left (mp_maxrounds) ...
+    public double EndVoteMinutesLeft { get; set; } = 3;    // ... or this many minutes (mp_timelimit)
+    public int ExtendMinutes { get; set; } = 0;            // an "extend" choice in that vote: minutes added to mp_timelimit
+    public int ExtendRounds { get; set; } = 0;             // and rounds added to mp_maxrounds
+    public int MaxExtends { get; set; } = 1;               // how many times per map
+    public int VoteTime { get; set; } = 20;                // seconds to vote
+    public int MapsInVote { get; set; } = 5;
+    public int RecentMaps { get; set; } = 0;               // the last maps played stay out of votes and nominations
+    public string VoteSound { get; set; } = "";            // sound for everyone when a vote opens, a path the "play" command knows
     public int MaxMapRetries { get; set; } = 3;            // loop breaker (loads that miss the cycle in the window)
     public int RetryWindowMinutes { get; set; } = 10;
     public int RetryPauseMinutes { get; set; } = 15;
@@ -45,9 +63,9 @@ public class CycleConfig
 public class WorkshopMapCycle : BasePlugin
 {
     public override string ModuleName => "WorkshopMapCycle";
-    public override string ModuleVersion => "1.0.0";
+    public override string ModuleVersion => "1.1.0";
     public override string ModuleAuthor => "";
-    public override string ModuleDescription => "Workshop map rotation, !rtv and !nominate";
+    public override string ModuleDescription => "Workshop map rotation, !rtv, !nominate and a vote for the next map";
 
     private CycleConfig _cfg = new();
     private string _cfgFile = "";
@@ -55,7 +73,10 @@ public class WorkshopMapCycle : BasePlugin
     private readonly HashSet<ulong> _rtv = new();
     private readonly List<MapEntry> _nominations = new();
     private readonly Dictionary<ulong, string> _votes = new();
-    private bool _voteOpen, _changing;
+    private bool _voteOpen, _changing, _endVoteDone, _atMatchEnd;
+    private int _extends, _voteId;
+    private float _limitBefore = -1; private int _roundsBefore = -1;      // the limits before an extension, put back on the next map
+    private readonly List<MapEntry> _recent = new();
     private MapEntry? _pending;
     private DateTime _mapStarted = DateTime.UtcNow, _lastVote = DateTime.MinValue, _emptySince = DateTime.UtcNow;
     // rename detection + loop breaker
@@ -86,6 +107,30 @@ public class WorkshopMapCycle : BasePlugin
         AddCommand("css_nominate", "Nominate a map for the next vote", (p, i) => { if (IsHuman(p)) Nominate(p!, i.ArgString.Trim()); });
         AddCommand("css_maps", "Maps on this server", (p, i) => MapsCmd(p, i));
         AddCommand("css_nextmap", "The next map", (p, i) => Reply(p, i, $"{Tag} Next map: {G(Label(NextMap()))}"));
+        AddCommand("css_timeleft", "Time or rounds left on this map", (p, i) => Reply(p, i, $"{Tag} {TimeLeftText()}"));
+        AddCommand("css_mapvote", "Admins: start a map vote now", (p, i) =>
+        {
+            if (!MayChange(p, i)) return;
+            if (_voteOpen || _changing || _matchEnded || _cfg.Maps.Count < 2) { Reply(p, i, $"{Tag} A map vote can't start now."); return; }
+            _pending = null; _atMatchEnd = false; StartVote(false);
+            Reply(p, i, $"{Tag} The vote is open.");
+        });
+        AddCommand("css_cancelvote", "Admins: stop the map vote, or forget the map that won it", (p, i) =>
+        {
+            if (!MayChange(p, i)) return;
+            if (!_voteOpen && _pending == null) { Reply(p, i, $"{Tag} There is no map vote to stop."); return; }
+            _voteOpen = false; _voteId++; _pending = null; _atMatchEnd = false; _rtv.Clear(); _votes.Clear();
+            foreach (var x in Players().Where(IsHuman)) MenuManager.CloseActiveMenu(x);
+            Server.PrintToChatAll($"{Tag} An admin stopped the map vote.");
+        });
+        AddCommand("css_setnextmap", "Admins: choose the next map", (p, i) =>
+        {
+            if (!MayChange(p, i)) return;
+            var m = Find(_cfg.Maps, i.ArgString.Trim().Trim('"'));
+            if (m == null) { Reply(p, i, $"{Tag} No such map here. {G("!maps")} lists them."); return; }
+            _voteOpen = false; _voteId++; _pending = m; _atMatchEnd = true; _endVoteDone = true;
+            Server.PrintToChatAll($"{Tag} Next map: {G(m.Label)}.");
+        });
         AddCommand("css_mapcycle_reload", "Reload workshop_mapcycle.json", (p, i) => { if (p == null) { LoadConfig(); i.ReplyToCommand($"[WorkshopMapCycle] {_cfg.Maps.Count} maps"); } });
         AddCommand("css_mapcycle_status", "Console: map cycle state", (p, i) =>
         {
@@ -100,8 +145,11 @@ public class WorkshopMapCycle : BasePlugin
         AddCommandListener("say_team", OnSay, HookMode.Post);
         RegisterListener<Listeners.OnMapStart>(map =>
         {
-            _rtv.Clear(); _votes.Clear(); _voteOpen = false; _pending = null; _changing = false; _matchEnded = false; _mapStarted = DateTime.UtcNow; _emptySince = DateTime.UtcNow;
+            _rtv.Clear(); _votes.Clear(); _voteOpen = false; _pending = null; _changing = false; _matchEnded = false; _endVoteDone = false; _atMatchEnd = false; _extends = 0; _voteId++; _mapStarted = DateTime.UtcNow; _emptySince = DateTime.UtcNow;
             var prev = _prevMap; _prevMap = map;
+            if (_limitBefore >= 0) Server.ExecuteCommand(FormattableString.Invariant($"mp_timelimit {_limitBefore}"));
+            if (_roundsBefore >= 0) Server.ExecuteCommand($"mp_maxrounds {_roundsBefore}");
+            _limitBefore = -1; _roundsBefore = -1;
             var reqId = _reqId; var reqAge = (DateTime.UtcNow - _reqAt).TotalSeconds; _reqId = null;
             if (_cfg.Maps.Count > 0 && ByName(map) == null)
             {
@@ -125,11 +173,12 @@ public class WorkshopMapCycle : BasePlugin
                     AddTimer(5f, () => Retry($"start map {map} is not in the cycle"), TimerFlags.STOP_ON_MAPCHANGE);
                 }
             }
-            if (ByName(map) != null) _misses.Clear();
+            if (ByName(map) is { } here) { _misses.Clear(); _recent.Remove(here); _recent.Insert(0, here); if (_recent.Count > 50) _recent.RemoveAt(50); }
             // per-map cfg after the game-mode cfg has run (again before every round, see OnRoundPrestart)
             AddTimer(3f, () => MapCfg("map start"), TimerFlags.STOP_ON_MAPCHANGE);
         });
         AddTimer(30f, IdleCheck, TimerFlags.REPEAT);
+        AddTimer(5f, EndVoteCheck, TimerFlags.REPEAT);
     }
 
     private const string Example = """
@@ -141,7 +190,9 @@ public class WorkshopMapCycle : BasePlugin
             { "Id": "", "Name": "de_inferno", "Label": "Inferno" }
           ],
           "DefaultMap": "de_mirage",
-          "IdleMinutes": 10
+          "IdleMinutes": 10,
+          // Ask for the next map before the match ends.
+          "EndVote": true
         }
         """;
 
@@ -159,6 +210,9 @@ public class WorkshopMapCycle : BasePlugin
                 (m.Official || (m.Id.All(char.IsDigit) && m.Id.Length > 3))).ToList();
             foreach (var m in _cfg.Maps.Where(m => m.Official && !LocalMap(m.Name)))
                 Console.WriteLine($"[WorkshopMapCycle] WARNING: official map {m.Name} is not in csgo/maps");
+            _cfg.VoteTime = Math.Clamp(_cfg.VoteTime, 5, 120); _cfg.MapsInVote = Math.Clamp(_cfg.MapsInVote, 1, 20);
+            _recent.RemoveAll(m => !_cfg.Maps.Contains(m));
+            if (Server.MapName is { Length: > 0 } && Current() is { } here && !_recent.Contains(here)) _recent.Insert(0, here);
             foreach (var m in _cfg.Maps) if (string.IsNullOrWhiteSpace(m.Label)) m.Label = m.Name;
         }
         catch (Exception e) { Console.WriteLine($"[WorkshopMapCycle] config {_cfgFile}: {e.Message}"); }
@@ -328,7 +382,7 @@ public class WorkshopMapCycle : BasePlugin
     public HookResult OnRoundEnd(EventRoundEnd e, GameEventInfo info)
     {
         // never during the end-of-match screen (the last round_end comes with the win panel; Valve's vote is open then)
-        if (_cfg.ChangeAtRoundEnd && _pending != null) AddTimer(4f, () => { if (!_matchEnded) ChangeTo(_pending, "vote winner at round end"); }, TimerFlags.STOP_ON_MAPCHANGE);
+        if (_cfg.ChangeAtRoundEnd && _pending != null && !_atMatchEnd) AddTimer(4f, () => { if (!_matchEnded && _pending != null && !_atMatchEnd) ChangeTo(_pending, "vote winner at round end"); }, TimerFlags.STOP_ON_MAPCHANGE);
         return HookResult.Continue;
     }
 
@@ -395,6 +449,7 @@ public class WorkshopMapCycle : BasePlugin
         {
             case "rtv": case "rockthevote": Rtv(p); break;
             case "nominate": Nominate(p!, ""); break;
+            case "timeleft": p!.PrintToChat($"{Tag} {TimeLeftText()}"); break;
             case "nextmap": p!.PrintToChat($"{Tag} Next map: {G(Label(NextMap()))}"); break;
             case "maps": case "currentmap": MapsCmd(p, null); break;
         }
@@ -412,71 +467,161 @@ public class WorkshopMapCycle : BasePlugin
     {
         if (!IsHuman(p)) return;
         if (_cfg.Maps.Count < 2) { p!.PrintToChat($"{Tag} This server has one map."); return; }
-        if (_voteOpen || _matchEnded) { p!.PrintToChat($"{Tag} A map vote is already open."); return; }
+        if (_voteOpen || _matchEnded || _changing) { p!.PrintToChat($"{Tag} A map vote is already open."); return; }
         if (_pending != null) { p!.PrintToChat($"{Tag} {G(_pending.Label)} is already coming next."); return; }
-        if ((DateTime.UtcNow - _mapStarted).TotalSeconds < 120) { p!.PrintToChat($"{Tag} Give the map 2 minutes first."); return; }
-        if ((DateTime.UtcNow - _lastVote).TotalSeconds < 300) { p!.PrintToChat($"{Tag} There was a map vote a moment ago, try again in a few minutes."); return; }
+        if ((DateTime.UtcNow - _mapStarted).TotalMinutes < _cfg.RtvMinMinutes) { p!.PrintToChat($"{Tag} Give the map {_cfg.RtvMinMinutes:0.#} minutes first."); return; }
+        if ((Rules()?.TotalRoundsPlayed ?? 0) < _cfg.RtvMinRounds) { p!.PrintToChat($"{Tag} You can ask for a vote after round {_cfg.RtvMinRounds}."); return; }
+        if ((DateTime.UtcNow - _lastVote).TotalMinutes < _cfg.RtvCooldownMinutes) { p!.PrintToChat($"{Tag} There was a map vote a moment ago, try again in a few minutes."); return; }
         int need = Math.Max(1, (int)Math.Ceiling(Humans() * _cfg.RtvRatio));
         if (!_rtv.Add(p!.SteamID)) { p.PrintToChat($"{Tag} You already want a new map ({_rtv.Count}/{need})."); return; }
         Server.PrintToChatAll($"{Tag} {G(p.PlayerName)} wants a new map ({_rtv.Count}/{need}). Type {G("rtv")} to agree.");
-        if (_rtv.Count >= need) StartVote();
+        if (_rtv.Count >= need) StartVote(false);
     }
 
     private void Nominate(CCSPlayerController p, string arg)
     {
+        var cool = Cooling();
         var maps = _cfg.Maps.Where(m => m != Current()).ToList();
         if (arg.Length == 0)
         {
             var menu = new ChatMenu("Nominate a map");
-            foreach (var m in maps) { var mm = m; menu.AddMenuOption(mm.Label, (pl, _) => Nominate(pl, mm.Name)); }
+            foreach (var m in maps.Where(m => !cool.Contains(m))) { var mm = m; menu.AddMenuOption(mm.Label, (pl, _) => Nominate(pl, mm.Name)); }
             MenuManager.OpenChatMenu(p, menu);
             return;
         }
-        var a = arg.ToLowerInvariant();
-        var hit = maps.FirstOrDefault(m => m.Name.Equals(a, StringComparison.OrdinalIgnoreCase) || m.Label.Equals(arg, StringComparison.OrdinalIgnoreCase))
-               ?? maps.FirstOrDefault(m => m.Name.Contains(a, StringComparison.OrdinalIgnoreCase) || m.Label.Contains(arg, StringComparison.OrdinalIgnoreCase));
+        var hit = Find(maps, arg);
         if (hit == null) { p.PrintToChat($"{Tag} No such map here. {G("!maps")} lists them."); return; }
+        if (cool.Contains(hit)) { p.PrintToChat($"{Tag} {hit.Label} was played a moment ago, pick another one."); return; }
         if (_nominations.Contains(hit)) { p.PrintToChat($"{Tag} {hit.Label} is already nominated."); return; }
         if (_nominations.Count >= 3) _nominations.RemoveAt(0);
         _nominations.Add(hit);
         Server.PrintToChatAll($"{Tag} {G(p.PlayerName)} nominated {G(hit.Label)}.");
     }
 
-    private void StartVote()
+    private static MapEntry? Find(List<MapEntry> maps, string arg) => arg.Length == 0 ? null :
+        maps.FirstOrDefault(m => m.Name.Equals(arg, StringComparison.OrdinalIgnoreCase) || m.Label.Equals(arg, StringComparison.OrdinalIgnoreCase))
+        ?? maps.FirstOrDefault(m => m.Name.Contains(arg, StringComparison.OrdinalIgnoreCase) || m.Label.Contains(arg, StringComparison.OrdinalIgnoreCase));
+
+    // the maps played last, without the one we are on. Never so many that fewer than two maps are left to choose from
+    private List<MapEntry> Cooling() => _recent.Where(m => m != Current() && _cfg.Maps.Contains(m)).Take(Math.Min(_cfg.RecentMaps, Math.Max(0, _cfg.Maps.Count - 3))).ToList();
+
+    private static bool MayChange(CCSPlayerController? p, CommandInfo i)
+    {
+        if (p == null || AdminManager.PlayerHasPermissions(p, "@css/changemap")) return true;
+        Reply(p, i, " You need the admin permission @css/changemap for that.");
+        return false;
+    }
+
+    private static CCSGameRules? Rules()
+    {
+        try { return Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault()?.GameRules; }
+        catch { return null; }
+    }
+
+    // ---- what is left of the match ------------------------------------------------------------------------------------
+    private static int? RoundsLeft(CCSGameRules gr, bool atLeast = true)
+    {
+        var best = Utilities.FindAllEntitiesByDesignerName<CCSTeam>("cs_team_manager").Where(x => x.TeamNum is 2 or 3).Select(x => x.Score).DefaultIfEmpty(0).Max();
+        return VoteLogic.RoundsLeft(ConVar.Find("mp_maxrounds")?.GetPrimitiveValue<int>() ?? 0, gr.TotalRoundsPlayed, best,
+                                    atLeast && (ConVar.Find("mp_match_can_clinch")?.GetPrimitiveValue<bool>() ?? false));
+    }
+
+    private static double? SecondsLeft(CCSGameRules gr)
+    {
+        var limit = ConVar.Find("mp_timelimit")?.GetPrimitiveValue<float>() ?? 0;
+        return limit <= 0 ? null : gr.GameStartTime + limit * 60 - Server.CurrentTime;
+    }
+
+    private string TimeLeftText()
+    {
+        var gr = Rules();
+        if (gr == null || gr.WarmupPeriod) return "The match has not started yet.";
+        var r = RoundsLeft(gr); var most = RoundsLeft(gr, false); var s = SecondsLeft(gr);
+        if (r == null && s == null) return "This map has no limit.";
+        return "Left on this map: " + string.Join(", or ", new[] { s is { } x ? (x <= 0 ? "this is the last round" : G(VoteLogic.Time(x))) : null, r is { } y ? G(y == most ? $"{y} round{(y == 1 ? "" : "s")}" : $"{y} to {most} rounds") : null }.Where(z => z != null)) + ".";
+    }
+
+    private void EndVoteCheck()
+    {
+        if (!_cfg.EndVote || _endVoteDone || _voteOpen || _changing || _matchEnded || _pending != null || _cfg.Maps.Count < 2 || Humans() == 0) return;
+        if ((DateTime.UtcNow - _mapStarted).TotalSeconds < 30 || (DateTime.UtcNow - _lastVote).TotalSeconds < 60) return;
+        var gr = Rules();
+        if (gr == null || gr.WarmupPeriod) return;
+        if (!VoteLogic.EndVoteDue(RoundsLeft(gr), SecondsLeft(gr), _cfg.EndVoteRoundsLeft, _cfg.EndVoteMinutesLeft)) return;
+        _endVoteDone = true;
+        StartVote(true);
+    }
+
+    private bool CanExtend() => _extends < _cfg.MaxExtends &&
+        ((_cfg.ExtendMinutes > 0 && (ConVar.Find("mp_timelimit")?.GetPrimitiveValue<float>() ?? 0) > 0) ||
+         (_cfg.ExtendRounds > 0 && (ConVar.Find("mp_maxrounds")?.GetPrimitiveValue<int>() ?? 0) > 0));
+
+    private void Extend()
+    {
+        var t = ConVar.Find("mp_timelimit")?.GetPrimitiveValue<float>() ?? 0;
+        var r = ConVar.Find("mp_maxrounds")?.GetPrimitiveValue<int>() ?? 0;
+        if (_extends == 0) { _limitBefore = t; _roundsBefore = r; }
+        _extends++; _endVoteDone = false;
+        var what = new List<string>();
+        if (_cfg.ExtendMinutes > 0 && t > 0) { Server.ExecuteCommand(FormattableString.Invariant($"mp_timelimit {t + _cfg.ExtendMinutes}")); what.Add($"{_cfg.ExtendMinutes} minutes"); }
+        if (_cfg.ExtendRounds > 0 && r > 0) { Server.ExecuteCommand($"mp_maxrounds {r + _cfg.ExtendRounds}"); what.Add($"{_cfg.ExtendRounds} rounds"); }
+        Server.PrintToChatAll($"{Tag} The map goes on for {G(string.Join(" and ", what))} more.");
+    }
+
+    // end = the vote before the match ends: the winner loads when the match is over
+    private void StartVote(bool end)
     {
         _voteOpen = true; _votes.Clear(); _lastVote = DateTime.UtcNow;
+        var id = ++_voteId;
         var cur = Current();
-        var pool = _cfg.Maps.Where(m => m != cur && !_nominations.Contains(m)).OrderBy(_ => _rnd.Next());
-        var options = _nominations.Concat(pool).Take(5).Select(m => m.Label).ToList();
-        var keep = "Keep " + (cur?.Label ?? Server.MapName);
-        options.Add(keep);
-        Server.PrintToChatAll($"{Tag} Map vote: pick one in the menu (20 seconds).");
+        var humans = Humans();
+        var cool = Cooling();
+        var nominated = _nominations.Where(m => m != cur && _cfg.Maps.Contains(m)).Take(_cfg.MapsInVote).ToList();
+        var pool = _cfg.Maps.Where(m => m != cur && !nominated.Contains(m) && !cool.Contains(m) && humans >= m.MinPlayers && (m.MaxPlayers <= 0 || humans <= m.MaxPlayers));
+        var maps = nominated.Concat(VoteLogic.Pick(pool, m => m.Weight, _cfg.MapsInVote - nominated.Count, _rnd)).ToList();
+        if (maps.Count == 0) { _voteOpen = false; _rtv.Clear(); Server.PrintToChatAll($"{Tag} There is no other map to vote for right now."); return; }
+        var options = maps.Select(m => m.Label).Distinct().ToList();
+        var keep = end ? "Extend this map" : "Keep " + (cur?.Label ?? Server.MapName);
+        if (!end || CanExtend()) options.Add(keep);
+        Server.PrintToChatAll($"{Tag} {(end ? "Vote for the next map" : "Map vote")}: pick one in the menu ({_cfg.VoteTime} seconds).");
+        var sound = _cfg.VoteSound.Length > 0 && _cfg.VoteSound.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '/' or '.');
         foreach (var pl in Players().Where(IsHuman))
         {
             var menu = new ChatMenu("Next map?");
             foreach (var o in options)
             {
                 var opt = o;
-                menu.AddMenuOption(opt, (x, _) => { if (!_voteOpen) return; _votes[x.SteamID] = opt; x.PrintToChat($"{Tag} You voted {G(opt)}."); });
+                menu.AddMenuOption(opt, (x, _) => { if (!_voteOpen || id != _voteId) return; _votes[x.SteamID] = opt; x.PrintToChat($"{Tag} You voted {G(opt)}."); });
             }
             MenuManager.OpenChatMenu(pl, menu);
+            if (sound) pl.ExecuteClientCommand($"play {_cfg.VoteSound}");
         }
-        AddTimer(20f, () =>
+        AddTimer(_cfg.VoteTime, () =>
         {
+            if (id != _voteId) return;                      // an admin stopped it, or the map changed
             _voteOpen = false; _rtv.Clear();
-            if (_votes.Count == 0) { Server.PrintToChatAll($"{Tag} Nobody voted, the map stays."); return; }
-            var win = _votes.Values.GroupBy(v => v).OrderByDescending(g => g.Count()).ThenBy(_ => _rnd.Next()).First();
-            var n = win.Count();
-            if (win.Key == keep) { Server.PrintToChatAll($"{Tag} The map stays ({n} vote{(n == 1 ? "" : "s")})."); return; }
-            _pending = _cfg.Maps.FirstOrDefault(m => m.Label == win.Key);
+            foreach (var x in Players().Where(IsHuman)) MenuManager.CloseActiveMenu(x);
+            if (VoteLogic.Winner(_votes.Values, _rnd) is not { } win)
+            {
+                Server.PrintToChatAll(end ? $"{Tag} Nobody voted. Next map: {G(Label(NextMap()))}." : $"{Tag} Nobody voted, the map stays.");
+                return;
+            }
+            var n = $"{win.Votes} vote{(win.Votes == 1 ? "" : "s")}";
+            if (win.Option == keep)
+            {
+                if (end) Extend(); else Server.PrintToChatAll($"{Tag} The map stays ({n}).");
+                return;
+            }
+            _pending = maps.FirstOrDefault(m => m.Label == win.Option);
             _nominations.Clear();
             if (_pending == null) return;
-            if (_cfg.ChangeAtRoundEnd)
-                Server.PrintToChatAll($"{Tag} {G(_pending.Label)} won the vote ({n} vote{(n == 1 ? "" : "s")}): it loads at the end of this round.");
+            _atMatchEnd = end;
+            if (end) Server.PrintToChatAll($"{Tag} Next map: {G(_pending.Label)} ({n}). It loads when this match is over.");
+            else if (_cfg.ChangeAtRoundEnd) Server.PrintToChatAll($"{Tag} {G(_pending.Label)} won the vote ({n}): it loads at the end of this round.");
             else
             {
-                Server.PrintToChatAll($"{Tag} {G(_pending.Label)} won the vote ({n} vote{(n == 1 ? "" : "s")}): loading in 5 seconds.");
-                AddTimer(5f, () => ChangeTo(_pending, "vote winner"));
+                Server.PrintToChatAll($"{Tag} {G(_pending.Label)} won the vote ({n}): loading in 5 seconds.");
+                AddTimer(5f, () => { if (_pending != null && !_atMatchEnd) ChangeTo(_pending, "vote winner"); }, TimerFlags.STOP_ON_MAPCHANGE);
             }
         });
     }
