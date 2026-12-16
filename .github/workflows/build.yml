@@ -1,0 +1,31 @@
+name: build
+# Builds every plugin as it is, and again with the newest CounterStrikeSharp. The weekly run shows when an update breaks one.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build
+        run: |
+          for p in $(git ls-files '*.csproj' | grep -v '^test/'); do echo "== $p"; dotnet build "$p" -c Release -o "out/$(basename "$p" .csproj)"; done
+      - name: Logic tests
+        run: |
+          for p in $(git ls-files 'test/*.csproj'); do echo "== $p"; dotnet run --project "$p" -c Release; done
+      - name: Build with the newest CounterStrikeSharp
+        run: |
+          for p in $(git ls-files '*.csproj' | grep -v '^test/'); do
+            echo "== $p"; dotnet add "$p" package CounterStrikeSharp.API; dotnet build "$p" -c Release -o "new/$(basename "$p" .csproj)"
+          done
